@@ -369,7 +369,7 @@ def handle_command(cl, group_id, message, username, text, members, recent_messag
         send(HELP)
     elif command == "!ping":
         if not is_privileged:
-            send("Know your place, brat.")
+            send("Know your place, fool.")
             return
         try:
             ts = message.timestamp
