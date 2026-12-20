@@ -481,10 +481,6 @@ def handle_command(cl, group_id, message, username, text, members, recent_messag
                 "text": rest,
                 "target_id": str(members[target]),
             }
-            send(
-                f"@{target}, reply YES to allow the continuous reply loop. "
-                f"Reply text: {rest}"
-            )
     elif command == "!dl":
         if not is_privileged:
             send("Only group admins can use this command.")
