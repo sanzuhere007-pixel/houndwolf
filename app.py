@@ -90,6 +90,11 @@ KNOWN = {}          # group_key -> set(user IDs)
 TG_STATE = {}       # Telegram setup wizard state per chat
 
 app = Flask(__name__)
+
+@app.route("/")
+def home():
+    return "Houndwolf is running", 200
+
 logging.basicConfig(level=logging.INFO)
 
 
