@@ -2,3 +2,4 @@ Flask>=3.0,<4
 requests>=2.31,<3
 instagrapi>=2.1,<3
 gunicorn>=21,<24
+python-telegram-bot>=21,<23
