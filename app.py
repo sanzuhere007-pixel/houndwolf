@@ -19,7 +19,7 @@ TG_TOKEN = os.getenv("TG_TOKEN", "").strip()
 TG_OWNER = os.getenv("TG_OWNER", "").strip()  # Telegram numeric user ID
 PANEL_PASSWORD = os.getenv("PANEL_PASSWORD", "").strip()
 
-SESSION_FILE = os.getenv("SESSION_FILE", "/var/data/ig_session.json")
+SESSION_FILE = os.getenv("SESSION_FILE", "/tmp/igbot_data/ig_session.json")
 
 def load_saved_session():
     """Load the session saved by the private Telegram setup wizard."""
