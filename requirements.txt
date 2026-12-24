@@ -1,3 +1,2 @@
-instagrapi==2.1.2
+instagrapi
 requests
-Pillow>=8.1.1
