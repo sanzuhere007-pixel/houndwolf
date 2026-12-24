@@ -25,10 +25,14 @@ EMPTY = {"autoreact": None, "breact": None, "afk": None, "delay": 30,
 state = {**EMPTY, **(json.loads(DATA.read_text()) if DATA.exists() else {})}
 last_ping, last_use = {}, {}
 loops = {}                       # thread id -> stop event for !loop
-LOOP_MAX = 999                     # bounded replies per run
+LOOP_MAX = 5                     # bounded replies per run
 loop_send_times = {}             # thread id -> send timestamps
 LOOP_RULES = {}                    # thread id -> bounded, opt-in quote reply rule
-NUKE_MAX_REPLIES = 999
+NUKE_MAX_REPLIES = 3
+
+LOOP_LOCK = threading.Lock()
+RECENT_MSGS = {}                 # tid -> list of recent msg objects
+LOOP_MIN_DELAY_SEC = 10.0        # avoid sub-second hammering
 
 HELP = """✨ IGBOT HELP ✨
 ━━━━━━━━━━━━
@@ -38,6 +42,7 @@ HELP = """✨ IGBOT HELP ✨
 !react @u 🔥/off
 !kick @u · !add @u
 !nuke @username <custom text> · !du
+!loop <custom text> · !stoploop
 !cn <group name>
 !autoreply text/off
 !status · !afk why · !help
@@ -69,10 +74,88 @@ def login(sessionid):
 
 
 def stop_loop(tid):
-    event = loops.pop(tid, None)
+    with LOOP_LOCK:
+        event = loops.pop(str(tid), None)
     if event:
         event.set()
     return bool(event)
+
+
+def record_recent_msg(tid, msg):
+    if getattr(msg, "item_type", None) == "action_log":
+        return
+    with LOOP_LOCK:
+        bucket = RECENT_MSGS.setdefault(str(tid), [])
+        bucket.append(msg)
+        RECENT_MSGS[str(tid)] = bucket[-40:]  # keep a bounded pool
+
+
+def pick_random_quote_msg(tid, target_uid=None, fallback_msg=None):
+    with LOOP_LOCK:
+        bucket = list(RECENT_MSGS.get(str(tid), []))
+    if target_uid:
+        candidates = [m for m in bucket if str(m.user_id) == str(target_uid)]
+    else:
+        candidates = bucket
+    if candidates:
+        return random.choice(candidates)
+    return fallback_msg
+
+
+def build_strike_text(custom_text, digits=6):
+    nonce = "".join(str(random.randint(0, 9)) for _ in range(digits))
+    return f"{custom_text} [{nonce}]"
+
+
+def start_quoted_pool_loop(cl, tid, custom_text, anchor_msg, target_uid=None):
+    stop_loop(tid)
+    event = threading.Event()
+    with LOOP_LOCK:
+        loops[str(tid)] = event
+
+    def run():
+        consecutive_errors = 0
+        while not event.is_set():
+            quote_msg = pick_random_quote_msg(tid, target_uid=target_uid, fallback_msg=anchor_msg)
+            if quote_msg is None:
+                if event.wait(LOOP_MIN_DELAY_SEC):
+                    break
+                continue
+            payload = build_strike_text(custom_text[:850])
+            try:
+                cl.direct_send(
+                    payload,
+                    thread_ids=[int(tid)],
+                    reply_to_message=quote_msg,
+                )
+                consecutive_errors = 0
+            except LoginRequired as exc:
+                print(f"Quote loop session expired in {tid}: {exc!r}")
+                break
+            except (ChallengeRequired, FeedbackRequired, PleaseWaitFewMinutes) as exc:
+                consecutive_errors += 1
+                cooldown = min(600.0, 60.0 * (2 ** min(consecutive_errors - 1, 3)))
+                print(f"Quote loop rate-limited in {tid}: {exc!r}; cooling down {cooldown}s")
+                if event.wait(cooldown):
+                    break
+                continue
+            except Exception as exc:
+                consecutive_errors += 1
+                cooldown = min(120.0, 15.0 * consecutive_errors)
+                print(f"Quote loop error in {tid}: {exc!r}; retrying in {cooldown}s")
+                if event.wait(cooldown):
+                    break
+                continue
+
+            delay = random.uniform(LOOP_MIN_DELAY_SEC, LOOP_MIN_DELAY_SEC + 4.0)
+            if event.wait(delay):
+                break
+
+        with LOOP_LOCK:
+            if loops.get(str(tid)) is event:
+                loops.pop(str(tid), None)
+
+    threading.Thread(target=run, daemon=True).start()
 
 
 def start_loop(cl, tid, note, anchor_message):
@@ -250,9 +333,27 @@ def handle(cl, rt, bot_name, thread, msg, is_owner, is_admin, owner_id):
                     "text": custom_text[:900],
                     "last_sent": 0.0,
                     "sent_count": 0,
+                    "next_gap": random.uniform(15.0, 30.0),
                 }
                 loop_send_times[tid] = []
                 say("nuke started 💣")
+    elif cmd == "!loop":
+        if not rest:
+            say("Usage: !loop <custom text>")
+        else:
+            target_uid = None
+            if args and args[0].startswith("@"):
+                target_uid = find_user(cl, thread, args[0])
+                custom_text = " ".join(args[1:]).strip()
+            else:
+                custom_text = rest
+            if not custom_text:
+                say("Usage: !loop <custom text>")
+            else:
+                start_quoted_pool_loop(cl, tid, custom_text, msg, target_uid=target_uid)
+                say("Loop started.")
+    elif cmd == "!stoploop":
+        say("Loop stopped." if stop_loop(tid) else "No active loop.")
     elif cmd == "!du":
         removed = LOOP_RULES.pop(tid, None)
         stopped = stop_loop(tid)
@@ -282,6 +383,7 @@ def check_inbox(cl, rt, bot_name, owner_id, started, seen):
     owner_name = state['owner']
     for thread in cl.direct_threads(amount=10, thread_message_limit=10):
         for msg in reversed(thread.messages):      # oldest first
+            record_recent_msg(thread.id, msg)
             if msg.id in seen:
                 continue
             seen.add(msg.id)                       # mark first: never run twice
@@ -301,12 +403,12 @@ def check_inbox(cl, rt, bot_name, owner_id, started, seen):
             text = (msg.text or "").lower()
 
             # Targeted quote-reply rule: only react to new messages from the
-            # selected member; custom text is sent unchanged with reply metadata.
+            # selected member; runs until !du / !stoploop with randomized gap.
             loop_rule = LOOP_RULES.get(str(thread.id))
             if (loop_rule and uid == loop_rule["target_id"]
                     and msg.item_type != "action_log"):
                 now = time.time()
-                if now - loop_rule["last_sent"] >= 10:
+                if now - loop_rule["last_sent"] >= loop_rule.get("next_gap", 15.0):
                     try:
                         cl.direct_send(
                             loop_rule["text"],
@@ -315,11 +417,10 @@ def check_inbox(cl, rt, bot_name, owner_id, started, seen):
                         )
                         loop_rule["last_sent"] = time.time()
                         loop_rule["sent_count"] += 1
-                        if loop_rule["sent_count"] >= NUKE_MAX_REPLIES:
-                            LOOP_RULES.pop(str(thread.id), None)
+                        loop_rule["next_gap"] = random.uniform(15.0, 30.0)
                     except Exception as exc:
-                        LOOP_RULES.pop(str(thread.id), None)
-                        print(f"Quote loop stopped after API error in {thread.id}: {exc!r}")
+                        loop_rule["last_sent"] = time.time() + 45.0
+                        print(f"Quote loop error in {thread.id}: {exc!r}")
 
             if is_owner:
                 if state["afk"] and not text.startswith("!afk"):
