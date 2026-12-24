@@ -27,7 +27,7 @@ last_ping, last_use = {}, {}
 loops = {}                       # thread id -> stop event for !loop
 LOOP_MAX = 5                     # bounded replies per run
 loop_send_times = {}             # thread id -> send timestamps
-LOOP_RULES = {}                    # thread id -> bounded, opt-in quote reply rule
+LOOP_RULES = {}                    # thread id -> quote reply rule
 NUKE_MAX_REPLIES = 3
 
 LOOP_LOCK = threading.Lock()
@@ -166,7 +166,6 @@ def start_loop(cl, tid, note, anchor_message):
     def run():
         sent = 0
         while sent < LOOP_MAX and not event.is_set():
-            now = time.time()
             try:
                 # Keep visible text exactly as supplied; attach real reply metadata.
                 cl.direct_send(
@@ -186,7 +185,7 @@ def start_loop(cl, tid, note, anchor_message):
                     break
 
         if loops.get(tid) is event:
-            loops.pop(tid)
+            loops.pop(tid, None)
 
     threading.Thread(target=run, daemon=True).start()
 
@@ -402,8 +401,7 @@ def check_inbox(cl, rt, bot_name, owner_id, started, seen):
                 rt.direct_send_reaction(str(thread.id), str(msg.id), emoji=chosen)
             text = (msg.text or "").lower()
 
-            # Targeted quote-reply rule: only react to new messages from the
-            # selected member; runs until !du / !stoploop with randomized gap.
+            # Targeted quote-reply rule: runs until !du / !stoploop with randomized gap.
             loop_rule = LOOP_RULES.get(str(thread.id))
             if (loop_rule and uid == loop_rule["target_id"]
                     and msg.item_type != "action_log"):
@@ -469,9 +467,6 @@ def run_bot(sessionid, owner, stop, box, notify):
 
     while not stop.is_set():
         try:
-            # Keep a realtime client for sending DM replies/reactions, but do not
-            # block on realtime_read_once(); that read loop caused BrokenPipeError
-            # on some hosted connections. New messages are detected via paced polling.
             if rt is None:
                 rt = cl.realtime_connect()
                 rt.direct_subscribe()
@@ -522,11 +517,26 @@ def main():
             time.sleep(5)
             return {}
 
-    def notify(text):
+    login_keyboard = {
+        "inline_keyboard": [
+            [{"text": "Session ID", "callback_data": "login_session"}]
+        ]
+    }
+    stop_keyboard = {
+        "inline_keyboard": [
+            [{"text": "Stop", "callback_data": "bot_stop"}]
+        ]
+    }
+
+    def notify(text, markup=None):
         print(text)
-        tg("sendMessage", chat_id=admin, text=text)
+        payload = {"chat_id": admin, "text": text}
+        if markup is not None:
+            payload["reply_markup"] = markup
+        tg("sendMessage", **payload)
 
     sessionid, owner = "", ""
+    stage = None  # None | "session" | "owner"
     worker, stop, box = None, threading.Event(), {}
 
     def running():
@@ -542,53 +552,76 @@ def main():
             worker.join(timeout=90)
         return not running()
 
-    notify("🤖 Ready. Send /session <id> then /owner <username or user ID>.")
+    def start_worker():
+        nonlocal worker, stop, box
+        if running() and not halt():
+            notify("Stopping previous session...", markup=stop_keyboard)
+            return
+        stop, box = threading.Event(), {}
+        worker = threading.Thread(
+            target=run_bot, args=(sessionid, owner, stop, box, notify), daemon=True
+        )
+        worker.start()
+        notify("Logging in...", markup=stop_keyboard)
+
+    notify("Choose how you want to login:", markup=login_keyboard)
     offset = 0
     while True:
         try:
             for update in tg("getUpdates", offset=offset, timeout=30).get("result", []):
                 offset = update["update_id"] + 1
-                msg = update.get("message") or {}
-                chat = msg.get("chat", {})
-                # Only you, and only in a private chat with the bot.
-                if str(msg.get("from", {}).get("id")) != admin or chat.get("type") != "private":
+
+                # Inline button clicks
+                cq = update.get("callback_query")
+                if cq:
+                    from_id = str((cq.get("from") or {}).get("id"))
+                    msg = cq.get("message") or {}
+                    chat = msg.get("chat") or {}
+                    if from_id != admin or chat.get("type") != "private":
+                        continue
+                    data = cq.get("data") or ""
+                    tg("answerCallbackQuery", callback_query_id=cq.get("id"))
+
+                    if data == "login_session":
+                        stage = "session"
+                        notify("Session ID :")
+                    elif data == "bot_stop":
+                        stage = None
+                        halt()
+                        notify("Choose how you want to login:", markup=login_keyboard)
                     continue
-                cmd, _, value = (msg.get("text") or "").strip().partition(" ")
-                cmd, value = cmd.lower(), value.strip()
-                if cmd == "/session" and value:
-                    sessionid = value
+
+                # Text messages
+                msg = update.get("message") or {}
+                chat = msg.get("chat") or {}
+                if str((msg.get("from") or {}).get("id")) != admin or chat.get("type") != "private":
+                    continue
+
+                text = (msg.get("text") or "").strip()
+                if not text:
+                    continue
+
+                if text.lower() == "/start":
+                    stage = None
+                    if running():
+                        notify("Logging in...", markup=stop_keyboard)
+                    else:
+                        notify("Choose how you want to login:", markup=login_keyboard)
+                    continue
+
+                if stage == "session":
+                    sessionid = text
+                    stage = "owner"
                     tg("deleteMessage", chat_id=chat["id"], message_id=msg["message_id"])
-                    notify("✅ Session ID saved (message deleted). "
-                           + ("Send /run." if owner else "Now send /owner."))
-                elif cmd == "/owner" and value:
-                    owner = value
-                    notify(f"✅ Owner set to {owner}. "
-                           + ("Send /run." if sessionid else "Now send /session."))
-                elif cmd == "/delay":
-                    if value.isdecimal() and 30 <= int(value) <= 86400:
-                        state["delay"] = int(value)
-                        save()
-                        notify(f"✅ Loop delay: {value}s")
-                    else:
-                        notify(f"Current: {state['delay']}s. Use /delay 30 (30 or more).")
-                elif cmd == "/run":
-                    if not sessionid or not owner:
-                        notify("Set both /session and /owner first.")
-                    elif not halt():
-                        notify("Old bot is still stopping. Try /run again shortly.")
-                    else:
-                        stop, box = threading.Event(), {}
-                        worker = threading.Thread(
-                            target=run_bot, args=(sessionid, owner, stop, box, notify), daemon=True)
-                        worker.start()
-                        notify("⏳ Logging in...")
-                elif cmd == "/stop":
-                    notify("🔴 Stopped." if halt() else "Still stopping...")
-                elif cmd == "/status":
-                    notify(f"{'🟢 Running' if running() else '🔴 Stopped'} | "
-                           f"session: {'set' if sessionid else 'missing'} | owner: {owner or 'missing'}")
+                    notify("Owner ID :")
+                elif stage == "owner":
+                    owner = text
+                    stage = None
+                    start_worker()
+                elif running():
+                    notify("Logging in...", markup=stop_keyboard)
                 else:
-                    notify("/session <id>\n/owner <username or ID>\n/run\n/stop\n/status\n/delay <seconds>")
+                    notify("Choose how you want to login:", markup=login_keyboard)
         except KeyboardInterrupt:
             halt()
             break
@@ -610,7 +643,6 @@ def health():
 def start_health_server():
     port = int(os.environ.get("PORT", "10000"))
     web_app.run(host="0.0.0.0", port=port, use_reloader=False)
-
 
 
 _bot_thread = None
