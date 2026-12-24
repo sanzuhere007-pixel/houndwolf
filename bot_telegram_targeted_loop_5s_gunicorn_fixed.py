@@ -1,9 +1,8 @@
 """Instagram DM command bot (instagrapi). Only the owner can run commands.
 The session ID and owner are set from a private Telegram chat."""
 import json
-import random
 import os
-import re
+import random
 import threading
 import time
 from pathlib import Path
@@ -25,10 +24,8 @@ EMPTY = {"autoreact": None, "breact": None, "afk": None, "delay": 30,
 state = {**EMPTY, **(json.loads(DATA.read_text()) if DATA.exists() else {})}
 last_ping, last_use = {}, {}
 loops = {}                       # thread id -> stop event for !loop
-LOOP_MAX = 5                     # bounded replies per run
 loop_send_times = {}             # thread id -> send timestamps
-LOOP_RULES = {}                    # thread id -> quote reply rule
-NUKE_MAX_REPLIES = 3
+LOOP_RULES = {}                  # thread id -> quote reply rule
 
 LOOP_LOCK = threading.Lock()
 RECENT_MSGS = {}                 # tid -> list of recent msg objects
@@ -158,38 +155,6 @@ def start_quoted_pool_loop(cl, tid, custom_text, anchor_msg, target_uid=None):
     threading.Thread(target=run, daemon=True).start()
 
 
-def start_loop(cl, tid, note, anchor_message):
-    """Bounded quote-only loop; timing variation is not rate-limit evasion."""
-    stop_loop(tid)
-    event = loops[tid] = threading.Event()
-
-    def run():
-        sent = 0
-        while sent < LOOP_MAX and not event.is_set():
-            try:
-                # Keep visible text exactly as supplied; attach real reply metadata.
-                cl.direct_send(
-                    note,
-                    thread_ids=[int(tid)],
-                    reply_to_message=anchor_message,
-                )
-                sent += 1
-            except Exception as e:
-                # Stop on API/rate-limit errors; do not retry or rotate timing.
-                print(f"Quote loop stopped after API error: {e!r}")
-                break
-
-            if sent < LOOP_MAX:
-                # At least 10 seconds; small variation for scheduling only.
-                if event.wait(random.uniform(10.0, 12.0)):
-                    break
-
-        if loops.get(tid) is event:
-            loops.pop(tid, None)
-
-    threading.Thread(target=run, daemon=True).start()
-
-
 def find_user(cl, thread, name):
     """Return the user ID for @name, checking chat members first."""
     name = name.lstrip("@").lower()
@@ -267,9 +232,10 @@ def handle(cl, rt, bot_name, thread, msg, is_owner, is_admin, owner_id):
         elif len(new_title) > 90:
             say("Group name is too long (max 90 characters before emoji).")
         else:
-            # Repeat the chosen name with a random emoji at the configured delay.
             stop_loop(tid)
-            event = loops[tid] = threading.Event()
+            event = threading.Event()
+            with LOOP_LOCK:
+                loops[tid] = event
             emojis = ["❤️", "🧡", "💛", "💚", "💙", "💜", "🖤", "🤍", "🤎", "💖", "💗", "💓", "💕", "💞"]
 
             def rename_loop():
@@ -286,8 +252,9 @@ def handle(cl, rt, bot_name, thread, msg, is_owner, is_admin, owner_id):
                         break
                     if event.wait(10):
                         return
-                if loops.get(tid) is event:
-                    loops.pop(tid, None)
+                with LOOP_LOCK:
+                    if loops.get(tid) is event:
+                        loops.pop(tid, None)
 
             threading.Thread(target=rename_loop, daemon=True).start()
             say("name change started😈")
@@ -316,7 +283,6 @@ def handle(cl, rt, bot_name, thread, msg, is_owner, is_admin, owner_id):
             state["autoreply"][tid] = note[:500]
             say(f"Auto-reply on (at most once every {state['delay']}s).")
     elif cmd == "!nuke":
-        # Syntax: !nuke @username custom text
         if len(args) < 2 or not args[0].startswith("@"):
             say("Usage: !nuke @username <custom text>")
         else:
@@ -326,15 +292,16 @@ def handle(cl, rt, bot_name, thread, msg, is_owner, is_admin, owner_id):
             if not target_id or not custom_text:
                 say("Couldn't find that group member, or custom text is empty.")
             else:
-                LOOP_RULES[tid] = {
-                    "target_id": str(target_id),
-                    "target_name": target_name,
-                    "text": custom_text[:900],
-                    "last_sent": 0.0,
-                    "sent_count": 0,
-                    "next_gap": random.uniform(15.0, 30.0),
-                }
-                loop_send_times[tid] = []
+                with LOOP_LOCK:
+                    LOOP_RULES[tid] = {
+                        "target_id": str(target_id),
+                        "target_name": target_name,
+                        "text": custom_text[:900],
+                        "last_sent": 0.0,
+                        "sent_count": 0,
+                        "next_gap": random.uniform(15.0, 30.0),
+                    }
+                    loop_send_times[tid] = []
                 say("nuke started 💣")
     elif cmd == "!loop":
         if not rest:
@@ -354,9 +321,10 @@ def handle(cl, rt, bot_name, thread, msg, is_owner, is_admin, owner_id):
     elif cmd == "!stoploop":
         say("Loop stopped." if stop_loop(tid) else "No active loop.")
     elif cmd == "!du":
-        removed = LOOP_RULES.pop(tid, None)
+        with LOOP_LOCK:
+            removed = LOOP_RULES.pop(tid, None)
+            loop_send_times.pop(tid, None)
         stopped = stop_loop(tid)
-        loop_send_times.pop(tid, None)
         say("Stopped." if removed or stopped else "No active loop.")
     elif cmd == "!ping":
         user = args[0].lstrip("@").lower()
@@ -371,9 +339,12 @@ def handle(cl, rt, bot_name, thread, msg, is_owner, is_admin, owner_id):
         state["afk"] = rest or "away"
         say(f"💤 AFK: {state['afk']}")
     elif cmd == "!status":
+        with LOOP_LOCK:
+            nuke_on = tid in LOOP_RULES
+            loop_on = tid in loops
         say(f"🟢 Up {int((time.time() - STARTED) // 60)} min | minereact: "
             f"{state['autoreact'] or 'off'} | breact: {state['breact'] or 'off'} | "
-            f"loop: {'on' if tid in loops else 'off'}")
+            f"loop: {'on' if loop_on else 'off'} | nuke: {'on' if nuke_on else 'off'}")
     elif f"@{bot_name}" in text.lower():
         say("I'm here! Send !help ✨")
 
@@ -381,6 +352,7 @@ def handle(cl, rt, bot_name, thread, msg, is_owner, is_admin, owner_id):
 def check_inbox(cl, rt, bot_name, owner_id, started, seen):
     owner_name = state['owner']
     for thread in cl.direct_threads(amount=10, thread_message_limit=10):
+        tid = str(thread.id)
         for msg in reversed(thread.messages):      # oldest first
             record_recent_msg(thread.id, msg)
             if msg.id in seen:
@@ -391,52 +363,64 @@ def check_inbox(cl, rt, bot_name, owner_id, started, seen):
             uid = str(msg.user_id)
             if uid == str(cl.user_id):             # the bot's own messages
                 if state["breact"] and msg.item_type != "action_log":
-                    rt.direct_send_reaction(str(thread.id), str(msg.id), emoji=state["breact"])
+                    rt.direct_send_reaction(tid, str(msg.id), emoji=state["breact"])
                     save()
                 continue
             is_owner = uid == owner_id
             is_admin = is_owner or uid in state["sudo"]
-            chosen = state["user_react"].get(str(thread.id), {}).get(uid)
+            chosen = state["user_react"].get(tid, {}).get(uid)
             if chosen and msg.item_type != "action_log":
-                rt.direct_send_reaction(str(thread.id), str(msg.id), emoji=chosen)
+                rt.direct_send_reaction(tid, str(msg.id), emoji=chosen)
             text = (msg.text or "").lower()
 
             # Targeted quote-reply rule: runs until !du / !stoploop with randomized gap.
-            loop_rule = LOOP_RULES.get(str(thread.id))
-            if (loop_rule and uid == loop_rule["target_id"]
-                    and msg.item_type != "action_log"):
-                now = time.time()
-                if now - loop_rule["last_sent"] >= loop_rule.get("next_gap", 15.0):
-                    try:
-                        cl.direct_send(
-                            loop_rule["text"],
-                            thread_ids=[int(thread.id)],
-                            reply_to_message=msg,
-                        )
-                        loop_rule["last_sent"] = time.time()
-                        loop_rule["sent_count"] += 1
-                        loop_rule["next_gap"] = random.uniform(15.0, 30.0)
-                    except Exception as exc:
-                        loop_rule["last_sent"] = time.time() + 45.0
-                        print(f"Quote loop error in {thread.id}: {exc!r}")
+            with LOOP_LOCK:
+                loop_rule = LOOP_RULES.get(tid)
+                should_send = False
+                if (loop_rule and uid == loop_rule["target_id"]
+                        and msg.item_type != "action_log"):
+                    now = time.time()
+                    if now - loop_rule["last_sent"] >= loop_rule.get("next_gap", 15.0):
+                        loop_rule["last_sent"] = now
+                        rule_text = loop_rule["text"]
+                        should_send = True
+            if should_send:
+                try:
+                    cl.direct_send(
+                        rule_text,
+                        thread_ids=[int(thread.id)],
+                        reply_to_message=msg,
+                    )
+                    with LOOP_LOCK:
+                        rule = LOOP_RULES.get(tid)
+                        if rule:
+                            rule["last_sent"] = time.time()
+                            rule["sent_count"] += 1
+                            rule["next_gap"] = random.uniform(15.0, 30.0)
+                except Exception as exc:
+                    with LOOP_LOCK:
+                        rule = LOOP_RULES.get(tid)
+                        if rule:
+                            rule["last_sent"] = time.time() + 45.0
+                    print(f"Quote loop error in {tid}: {exc!r}")
 
             if is_owner:
                 if state["afk"] and not text.startswith("!afk"):
                     state["afk"] = None            # you're back
                 if (state["autoreact"] and msg.item_type != "action_log"
                         and not text.startswith("!minereact")):
-                    rt.direct_send_reaction(str(thread.id), str(msg.id), emoji=state["autoreact"])
+                    rt.direct_send_reaction(tid, str(msg.id), emoji=state["autoreact"])
             elif (state["afk"] and f"@{owner_name}" in text
                   and time.time() - last_use.get("afk", 0) > 60):
                 last_use["afk"] = time.time()
-                rt.direct_send_text(str(thread.id), f"💤 {owner_name} is AFK: {state['afk']}")
-            note = state["autoreply"].get(str(thread.id))
-            key = ("autoreply", str(thread.id))
+                rt.direct_send_text(tid, f"💤 {owner_name} is AFK: {state['afk']}")
+            note = state["autoreply"].get(tid)
+            key = ("autoreply", tid)
             if (note and not is_owner and msg.item_type != "action_log"
                     and not text.startswith("!")
                     and time.time() - last_use.get(key, 0) >= state["delay"]):
                 last_use[key] = time.time()
-                rt.direct_send_text(str(thread.id), note)
+                rt.direct_send_text(tid, note)
             handle(cl, rt, bot_name, thread, msg, is_owner, is_admin, owner_id)
             save()
 
@@ -494,7 +478,11 @@ def run_bot(sessionid, owner, stop, box, notify):
             rt = None
             stop.wait(10)
 
-    for tid in list(loops):
+    with LOOP_LOCK:
+        tids = list(loops)
+        LOOP_RULES.clear()
+        loop_send_times.clear()
+    for tid in tids:
         stop_loop(tid)
     try:
         cl.realtime_disconnect()
@@ -522,21 +510,30 @@ def main():
             [{"text": "Session ID", "callback_data": "login_session"}]
         ]
     }
+    owner_button_keyboard = {
+        "inline_keyboard": [
+            [{"text": "Owner ID", "callback_data": "enter_owner"}]
+        ]
+    }
     stop_keyboard = {
         "inline_keyboard": [
             [{"text": "Stop", "callback_data": "bot_stop"}]
         ]
     }
 
-    def notify(text, markup=None):
+    def notify(text, markup=None, chat_id=None):
         print(text)
-        payload = {"chat_id": admin, "text": text}
+        payload = {"chat_id": chat_id or admin, "text": text}
         if markup is not None:
             payload["reply_markup"] = markup
         tg("sendMessage", **payload)
 
+    def bot_notify(text, markup=None):
+        notify(text, markup=markup or stop_keyboard, chat_id=admin)
+
     sessionid, owner = "", ""
-    stage = None  # None | "session" | "owner"
+    # None | "awaiting_session" | "owner_ready" | "awaiting_owner"
+    stage = None
     worker, stop, box = None, threading.Event(), {}
 
     def running():
@@ -552,17 +549,17 @@ def main():
             worker.join(timeout=90)
         return not running()
 
-    def start_worker():
+    def start_worker(chat_id=None):
         nonlocal worker, stop, box
         if running() and not halt():
-            notify("Stopping previous session...", markup=stop_keyboard)
+            notify("Stopping previous session...", markup=stop_keyboard, chat_id=chat_id)
             return
         stop, box = threading.Event(), {}
         worker = threading.Thread(
-            target=run_bot, args=(sessionid, owner, stop, box, notify), daemon=True
+            target=run_bot, args=(sessionid, owner, stop, box, bot_notify), daemon=True
         )
         worker.start()
-        notify("Logging in...", markup=stop_keyboard)
+        notify("Logging in...", markup=stop_keyboard, chat_id=chat_id)
 
     notify("Choose how you want to login:", markup=login_keyboard)
     offset = 0
@@ -583,12 +580,19 @@ def main():
                     tg("answerCallbackQuery", callback_query_id=cq.get("id"))
 
                     if data == "login_session":
-                        stage = "session"
-                        notify("Session ID :")
+                        stage = "awaiting_session"
+                        notify("Session ID :", chat_id=chat["id"])
+                    elif data == "enter_owner":
+                        if not sessionid:
+                            stage = "awaiting_session"
+                            notify("Session ID :", chat_id=chat["id"])
+                        else:
+                            stage = "awaiting_owner"
+                            notify("Owner ID :", chat_id=chat["id"])
                     elif data == "bot_stop":
                         stage = None
                         halt()
-                        notify("Choose how you want to login:", markup=login_keyboard)
+                        notify("Choose how you want to login:", markup=login_keyboard, chat_id=chat["id"])
                     continue
 
                 # Text messages
@@ -604,24 +608,25 @@ def main():
                 if text.lower() == "/start":
                     stage = None
                     if running():
-                        notify("Logging in...", markup=stop_keyboard)
+                        notify("Logging in...", markup=stop_keyboard, chat_id=chat["id"])
                     else:
-                        notify("Choose how you want to login:", markup=login_keyboard)
+                        notify("Choose how you want to login:", markup=login_keyboard, chat_id=chat["id"])
                     continue
 
-                if stage == "session":
+                if stage == "awaiting_session":
                     sessionid = text
-                    stage = "owner"
-                    tg("deleteMessage", chat_id=chat["id"], message_id=msg["message_id"])
-                    notify("Owner ID :")
-                elif stage == "owner":
+                    stage = "owner_ready"
+                    notify("Press Owner ID to continue:", markup=owner_button_keyboard, chat_id=chat["id"])
+                elif stage == "awaiting_owner":
                     owner = text
                     stage = None
-                    start_worker()
+                    start_worker(chat_id=chat["id"])
+                elif stage == "owner_ready":
+                    notify("Press Owner ID to continue:", markup=owner_button_keyboard, chat_id=chat["id"])
                 elif running():
-                    notify("Logging in...", markup=stop_keyboard)
+                    notify("Logging in...", markup=stop_keyboard, chat_id=chat["id"])
                 else:
-                    notify("Choose how you want to login:", markup=login_keyboard)
+                    notify("Choose how you want to login:", markup=login_keyboard, chat_id=chat["id"])
         except KeyboardInterrupt:
             halt()
             break
