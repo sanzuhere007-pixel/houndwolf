@@ -1,4 +1,4 @@
-instagrapi==2.2.1
+instagrapi
 requests
 Flask
 gunicorn
