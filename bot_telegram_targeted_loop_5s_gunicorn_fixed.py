@@ -25,10 +25,10 @@ EMPTY = {"autoreact": None, "breact": None, "afk": None, "delay": 30,
 state = {**EMPTY, **(json.loads(DATA.read_text()) if DATA.exists() else {})}
 last_ping, last_use = {}, {}
 loops = {}                       # thread id -> stop event for !loop
-LOOP_MAX = 5                     # bounded replies per run
+LOOP_MAX = 999                     # bounded replies per run
 loop_send_times = {}             # thread id -> send timestamps
 LOOP_RULES = {}                    # thread id -> bounded, opt-in quote reply rule
-NUKE_MAX_REPLIES = 3
+NUKE_MAX_REPLIES = 999
 
 HELP = """✨ IGBOT HELP ✨
 ━━━━━━━━━━━━
