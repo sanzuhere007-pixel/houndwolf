@@ -1,9 +1,16 @@
+#!/usr/bin/env python3
+"""
+Instagram Swipe Bot - Owner ID based commands
+- Owner: Instagram account ID/username (commands allowed)
+- Others: stfu bitch 🙃
+"""
+
 import os
 import random
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set
 
 import requests
 from flask import Flask, jsonify
@@ -11,65 +18,25 @@ from instagrapi import Client
 
 app = Flask(__name__)
 
+# Configuration
 TG_BOT_TOKEN = os.getenv("TG_BOT_TOKEN", "").strip()
-TG_ADMIN_ID = os.getenv("TG_ADMIN_ID", "").strip()
-DEFAULT_POLL_SEC = float(os.getenv("IG_POLL_SEC", "1.5"))
-DEFAULT_THREADS_AMOUNT = int(os.getenv("IG_THREADS_AMOUNT", "20"))
-DEFAULT_BACKLOG_LIMIT = int(os.getenv("IG_BACKLOG_LIMIT", "100"))
-NON_ADMIN_REPLY = "stfu bitch \U0001f595\U0001f3fb"
+TG_ADMIN_ID = os.getenv("TG_ADMIN_ID", "").strip()  # Telegram admin (optional)
+IG_OWNER_ID = os.getenv("IG_OWNER_ID", "").strip()  # Instagram Owner ID (commands allowed)
+IG_OWNER_USERNAME = os.getenv("IG_OWNER_USERNAME", "").strip()  # Instagram Owner Username (optional)
+IG_POLL_SEC = float(os.getenv("IG_POLL_SEC", "1.5"))
+IG_THREADS_AMOUNT = int(os.getenv("IG_THREADS_AMOUNT", "20"))
+IG_BACKLOG_LIMIT = int(os.getenv("IG_BACKLOG_LIMIT", "100"))
 
+NON_ADMIN_REPLY = "stfu bitch 🙃"
 
-class UniqueMsDelay:
-    """Har message ke liye pichhle se alag millisecond delay."""
-
-    def __init__(self, min_ms: int = 2200, max_ms: int = 14500):
-        self.min_ms = min_ms
-        self.max_ms = max_ms
-        self.last_ms: Optional[int] = None
-
-    def next_sleep(self) -> float:
-        ms = random.randint(self.min_ms, self.max_ms)
-        if ms == self.last_ms:
-            ms = self.max_ms if ms < self.max_ms else self.min_ms
-        self.last_ms = ms
-        return ms / 1000.0
-
-
-@dataclass
-class LoopJob:
-    thread_id: str
-    target_username: str
-    texts: List[str]
-    running: bool = True
-    cursor_idx: int = 0
-    seen_msg_ids: List[str] = field(default_factory=list)
-    backlog_done: bool = False
-    rate_streak: int = 0
-
-    def mark_seen(self, mid: str) -> None:
-        if mid not in self.seen_msg_ids:
-            self.seen_msg_ids.append(mid)
-            if len(self.seen_msg_ids) > 5000:
-                del self.seen_msg_ids[:-2500]
-
-
-@dataclass
-class WizardState:
-    step: str = "idle"  # "idle" | "await_session" | "await_owner"
-    session_id: Optional[str] = None
-
-
+# Global State
 STATE_LOCK = threading.Lock()
-WIZARDS: Dict[str, WizardState] = {}
-JOBS: Dict[str, LoopJob] = {}
+WIZARDS: Dict[str, dict] = {}
+JOBS: Dict[str, dict] = {}
 IG_CLIENT: Optional[Client] = None
-IG_OWNER_USERNAME: str = ""
-IG_OWNER_USER_ID: str = ""
 IG_USER_ID: str = ""
 IG_USERNAME: str = ""
 IG_STATUS: str = "logged_out"
-TG_OFFSET: Optional[int] = None
-USER_CACHE: Dict[str, str] = {}
 BOOT_TIME = time.monotonic()
 
 
@@ -83,26 +50,16 @@ def tg_api(method: str, payload: dict) -> dict:
             timeout=20,
         )
         return r.json() if r.ok else {}
-    except Exception as e:
-        print(f"[TG_ERR] {method}: {e}")
+    except Exception:
         return {}
 
 
 def tg_send(chat_id: str, text: str, reply_markup: Optional[dict] = None) -> Optional[int]:
     payload = {"chat_id": chat_id, "text": text}
-    if reply_markup is not None:
+    if reply_markup:
         payload["reply_markup"] = reply_markup
     data = tg_api("sendMessage", payload)
-    res = data.get("result") or {}
-    return res.get("message_id")
-
-
-def start_keyboard() -> dict:
-    return {
-        "keyboard": [[{"text": "/start"}]],
-        "resize_keyboard": True,
-        "is_persistent": True,
-    }
+    return data.get("result", {}).get("message_id")
 
 
 def control_keyboard() -> dict:
@@ -124,9 +81,10 @@ def resolve_ig_username(cl: Client, user_id: str) -> str:
     uid = str(user_id or "").strip()
     if not uid:
         return ""
+    cached = ""
     with STATE_LOCK:
         cached = USER_CACHE.get(uid)
-    if cached is not None:
+    if cached:
         return cached
     uname = ""
     try:
@@ -143,29 +101,32 @@ def resolve_ig_username(cl: Client, user_id: str) -> str:
 
 
 def is_ig_owner(user_id: str, username: str) -> bool:
+    """Check if sender is Instagram Owner (can use commands)"""
     uid = str(user_id or "").strip()
     uname = (username or "").strip().lstrip("@").lower()
-    with STATE_LOCK:
-        owner_user = IG_OWNER_USERNAME.strip().lstrip("@").lower()
-        owner_id = IG_OWNER_USER_ID.strip()
-        bot_uid = IG_USER_ID.strip()
-        bot_user = IG_USERNAME.strip().lstrip("@").lower()
-
-    if bot_uid and uid == bot_uid:
+    
+    # Check by ID first
+    if IG_OWNER_ID and uid and uid == IG_OWNER_ID.strip():
         return True
-    if bot_user and uname == bot_user:
+    
+    # Check by username
+    if IG_OWNER_USERNAME:
+        owner_uname = IG_OWNER_USERNAME.strip().lstrip("@").lower()
+        if uname and uname == owner_uname:
+            return True
+    
+    # If no owner set, allow everyone (for testing)
+    if not IG_OWNER_ID and not IG_OWNER_USERNAME:
         return True
-    if owner_id and uid == owner_id:
-        return True
-    if owner_user and uname == owner_user:
-        return True
-    if not owner_id and not owner_user:
-        return True
+    
     return False
 
 
-def login_instagram(session_id: str, owner_input: str) -> Tuple[bool, str]:
-    global IG_CLIENT, IG_OWNER_USERNAME, IG_OWNER_USER_ID, IG_USER_ID, IG_USERNAME, IG_STATUS
+USER_CACHE: Dict[str, str] = {}
+
+
+def login_instagram(session_id: str, owner_input: str) -> tuple:
+    global IG_CLIENT, IG_OWNER_ID, IG_OWNER_USERNAME, IG_USER_ID, IG_USERNAME, IG_STATUS
     try:
         cl = Client()
         cl.login_by_sessionid(session_id.strip())
@@ -178,10 +139,12 @@ def login_instagram(session_id: str, owner_input: str) -> Tuple[bool, str]:
         except Exception:
             pass
 
+        # Parse owner input
         raw_owner = (owner_input or "").strip().lstrip("@")
         owner_id = raw_owner if raw_owner.isdigit() else ""
         owner_username = "" if raw_owner.isdigit() else raw_owner.lower()
 
+        # Resolve owner username if only ID given
         if owner_id and not owner_username:
             owner_username = resolve_ig_username(cl, owner_id)
         elif owner_username and not owner_id:
@@ -190,31 +153,29 @@ def login_instagram(session_id: str, owner_input: str) -> Tuple[bool, str]:
             except Exception:
                 owner_id = ""
 
+        # Fallback: if no owner set, use bot itself
         if not owner_id:
             owner_id = uid
         if not owner_username:
             owner_username = bot_username
-
-        session_label = bot_username or uid or "unknown"
-        owner_label = owner_username or raw_owner or session_label
 
         with STATE_LOCK:
             IG_CLIENT = cl
             IG_USER_ID = uid
             IG_USERNAME = bot_username
             IG_OWNER_USERNAME = owner_username
-            IG_OWNER_USER_ID = owner_id
+            IG_OWNER_ID = owner_id
             USER_CACHE.clear()
             if uid:
                 USER_CACHE[uid] = bot_username
             if owner_id:
                 USER_CACHE[owner_id] = owner_username
-            IG_STATUS = f"logged_in:{session_label}"
-        return True, f"id: @{session_label}\nowner: @{owner_label}"
+            IG_STATUS = f"logged_in:{bot_username or uid}"
+        return True, f"id: @{bot_username or uid}\nowner: @{owner_username or owner_id}"
     except Exception as e:
         with STATE_LOCK:
             IG_STATUS = f"login_failed:{type(e).__name__}"
-        return False, f"Login failed: {type(e).__name__}: {e}"
+        return False, f"Error: {type(e).__name__}: {e}"
 
 
 def send_plain(cl: Client, thread_id: str, text: str):
@@ -224,8 +185,7 @@ def send_plain(cl: Client, thread_id: str, text: str):
 def send_quoted_reply(cl: Client, thread_id: str, text: str, reply_to_id: Optional[str]):
     tid = int(thread_id)
     res = None
-    last_err: Optional[Exception] = None
-
+    last_err = None
     if reply_to_id:
         rid = str(reply_to_id)
         for kwargs in (
@@ -238,7 +198,6 @@ def send_quoted_reply(cl: Client, thread_id: str, text: str, reply_to_id: Option
                     break
             except Exception as e:
                 last_err = e
-
         if res is None:
             for fn_name in ("direct_send_v2", "direct_send_v1"):
                 fn = getattr(cl, fn_name, None)
@@ -249,10 +208,8 @@ def send_quoted_reply(cl: Client, thread_id: str, text: str, reply_to_id: Option
                             break
                     except Exception as e:
                         last_err = e
-
-        if res is None and last_err is not None:
-            print(f"[QUOTE_FALLBACK] tid={tid} rid={rid} err={type(last_err).__name__}: {last_err}")
-
+        if res is None and last_err:
+            print(f"[QUOTE_FALLBACK] tid={tid} rid={rid} err={type(last_err).__name__}")
     if res is None:
         res = cl.direct_send(text, thread_ids=[tid])
     return res
@@ -264,40 +221,30 @@ def fetch_ordered_messages(cl: Client, thread_id: str, limit: int = 100):
 
 
 def stop_and_reset_all(chat_key: Optional[str] = None) -> int:
-    global IG_CLIENT, IG_OWNER_USERNAME, IG_OWNER_USER_ID, IG_USER_ID, IG_USERNAME, IG_STATUS
+    global IG_CLIENT, IG_OWNER_ID, IG_OWNER_USERNAME, IG_USER_ID, IG_USERNAME, IG_STATUS
     with STATE_LOCK:
-        count = sum(1 for j in JOBS.values() if j.running)
+        count = sum(1 for j in JOBS.values() if j.get("running", False))
         for j in JOBS.values():
-            j.running = False
+            j["running"] = False
         JOBS.clear()
         USER_CACHE.clear()
         IG_CLIENT = None
+        IG_OWNER_ID = ""
         IG_OWNER_USERNAME = ""
-        IG_OWNER_USER_ID = ""
         IG_USER_ID = ""
         IG_USERNAME = ""
         IG_STATUS = "logged_out"
-        if chat_key:
-            WIZARDS[chat_key] = WizardState(step="await_session", session_id=None)
-        else:
-            for wiz in WIZARDS.values():
-                wiz.step = "await_session"
-                wiz.session_id = None
     return count
 
 
 def format_status_text() -> str:
     with STATE_LOCK:
-        active = [tid for tid, j in JOBS.items() if j.running]
         session_label = IG_USERNAME or IG_USER_ID or "not_logged_in"
         owner_label = IG_OWNER_USERNAME or "not_set"
-        state = "logged_in" if IG_CLIENT is not None else IG_STATUS
+        state = "logged_in" if IG_CLIENT else IG_STATUS
     uptime_s = int(time.monotonic() - BOOT_TIME)
-    return (
-        f"id: @{session_label}\n"
-        f"owner: @{owner_label}\n"
-        f"state: {state} | uptime: {uptime_s}s | active: {len(active)}"
-    )
+    active = len([j for j in JOBS.values() if j.get("running", False)])
+    return f"id: @{session_label}\nowner: @{owner_label}\nstate: {state}\nuptime: {uptime_s}s | active: {active}"
 
 
 def handle_tg_message(chat_id: str, text: str) -> None:
@@ -307,33 +254,32 @@ def handle_tg_message(chat_id: str, text: str) -> None:
 
     clean = (text or "").strip()
     with STATE_LOCK:
-        wiz = WIZARDS.setdefault(chat_key, WizardState())
+        wiz = WIZARDS.setdefault(chat_key, {"step": "idle", "session_id": None})
 
     if clean == "/start":
         with STATE_LOCK:
-            wiz.step = "await_session"
-            wiz.session_id = None
-        tg_send(chat_key, "Send Session Id", reply_markup=start_keyboard())
+            wiz["step"] = "await_session"
+            wiz["session_id"] = None
+        tg_send(chat_key, "Send Session Id", reply_markup=control_keyboard())
         return
 
-    if wiz.step == "await_session":
+    if wiz.get("step") == "await_session":
         with STATE_LOCK:
-            wiz.session_id = clean
-            wiz.step = "await_owner"
-        tg_send(chat_key, "Send Owner Id", reply_markup=start_keyboard())
+            wiz["session_id"] = clean
+            wiz["step"] = "await_owner"
+        tg_send(chat_key, "Send Instagram Owner ID (or Username)", reply_markup=control_keyboard())
         return
 
-    if wiz.step == "await_owner":
-        session_val = wiz.session_id or ""
+    if wiz.get("step") == "await_owner":
+        session_val = wiz.get("session_id", "")
         with STATE_LOCK:
-            wiz.step = "idle"
-            wiz.session_id = None
-
+            wiz["step"] = "idle"
+            wiz["session_id"] = None
         ok, status_msg = login_instagram(session_val, clean)
         if ok:
             tg_send(chat_key, status_msg, reply_markup=control_keyboard())
         else:
-            tg_send(chat_key, f"Error: {status_msg}", reply_markup=start_keyboard())
+            tg_send(chat_key, f"Error: {status_msg}", reply_markup=control_keyboard())
         return
 
     if clean == "/status":
@@ -355,7 +301,7 @@ def handle_tg_callback(callback_id: str, chat_id: str, data: str) -> None:
         tg_send(
             chat_key,
             f"Stopped & reset ({stopped} active job(s) cleared).\nSend Session Id",
-            reply_markup=start_keyboard(),
+            reply_markup=control_keyboard(),
         )
 
 
@@ -376,14 +322,12 @@ def telegram_poller_loop() -> None:
             data = r.json() if r.ok else {}
             for upd in data.get("result") or []:
                 TG_OFFSET = int(upd["update_id"]) + 1
-
                 msg = upd.get("message") or {}
                 chat = msg.get("chat") or {}
                 chat_id = chat.get("id")
                 text = msg.get("text")
                 if chat_id is not None and text is not None:
                     handle_tg_message(str(chat_id), str(text))
-
                 cq = upd.get("callback_query") or {}
                 cq_id = cq.get("id")
                 cq_data = cq.get("data") or ""
@@ -396,8 +340,60 @@ def telegram_poller_loop() -> None:
             time.sleep(3)
 
 
-def parse_swipe_arg(arg: str) -> Tuple[str, List[str]]:
-    """Parses: '@username text1 | text2' -> ('username', ['text1', 'text2'])."""
+def handle_ig_command(cl: Client, thread_id: str, sender_id: str, sender_username: str, msg_id: str, text: str) -> None:
+    parts = text.strip().split(maxsplit=1)
+    cmd = parts[0].lower()
+    arg = parts[1].strip() if len(parts) > 1 else ""
+
+    # Ping
+    if cmd in {"ping", "!ping"}:
+        uptime_ms = int((time.monotonic() - BOOT_TIME) * 1000)
+        send_plain(cl, thread_id, f"{uptime_ms}ms")
+        return
+
+    # Nuke/Loop mode
+    if cmd in {"!swipe", "!nuke"}:
+        target_username, texts = parse_swipe_arg(arg)
+        if not texts:
+            print(f"[SWIPE_SKIP_EMPTY] tid={thread_id}")
+            return
+        with STATE_LOCK:
+            JOBS[thread_id] = {
+                "thread_id": thread_id,
+                "target_username": target_username,
+                "texts": texts,
+                "running": True,
+                "backlog_done": False,
+                "cursor_idx": 0,
+                "seen_msg_ids": [],
+            }
+        send_plain(cl, thread_id, "🔥 Swipe started")
+        print(f"[SWIPE_STARTED] tid={thread_id} target={target_username} texts={texts}")
+        return
+
+    # Stop
+    if cmd == "!du":
+        with STATE_LOCK:
+            job = JOBS.pop(thread_id, None)
+            if job:
+                job["running"] = False
+        send_plain(cl, thread_id, "🛑 Swipe stopped")
+        print(f"[SWIPE_OFF] tid={thread_id}")
+        return
+
+    # Non-owner command check
+    with STATE_LOCK:
+        bot_uid = IG_USER_ID
+    if str(sender_id) != str(bot_uid):
+        resolved_username = sender_username or resolve_ig_username(cl, sender_id)
+        if not is_ig_owner(sender_id, resolved_username):
+            send_quoted_reply(cl, thread_id, NON_ADMIN_REPLY, msg_id)
+            return
+
+    # Default: do nothing
+
+
+def parse_swipe_arg(arg: str) -> tuple:
     raw = (arg or "").strip()
     if not raw:
         return "", []
@@ -411,71 +407,36 @@ def parse_swipe_arg(arg: str) -> Tuple[str, List[str]]:
     return "", texts
 
 
-def handle_ig_command(cl: Client, thread_id: str, sender_id: str, sender_username: str, msg_id: str, text: str) -> None:
-    parts = text.strip().split(maxsplit=1)
-    cmd = parts[0].lower()
-    arg = parts[1].strip() if len(parts) > 1 else ""
-
-    # ping -> non-quoted reply with ms only
-    if cmd in {"ping", "!ping"}:
-        uptime_ms = int((time.monotonic() - BOOT_TIME) * 1000)
-        send_plain(cl, thread_id, f"{uptime_ms}ms")
-        return
-
-    # Only 2 commands: !swipe and !du
-    if cmd not in {"!swipe", "!du"}:
-        return
-
-    with STATE_LOCK:
-        bot_uid = IG_USER_ID
-    if str(sender_id) != str(bot_uid):
-        resolved_username = sender_username or resolve_ig_username(cl, sender_id)
-        if not is_ig_owner(sender_id, resolved_username):
-            send_quoted_reply(cl, thread_id, NON_ADMIN_REPLY, msg_id)
-            return
-
-    if cmd == "!du":
-        with STATE_LOCK:
-            job = JOBS.pop(thread_id, None)
-            if job:
-                job.running = False
-        send_plain(cl, thread_id, "swipe off")
-        print(f"[SWIPE_OFF] tid={thread_id}")
-        return
-
-    target_username, texts = parse_swipe_arg(arg)
-    if not texts:
-        print(f"[SWIPE_SKIP_EMPTY] tid={thread_id}")
-        return
-
-    with STATE_LOCK:
-        JOBS[thread_id] = LoopJob(
-            thread_id=thread_id,
-            target_username=target_username,
-            texts=texts,
-            running=True,
-            backlog_done=False,
-        )
-    send_plain(cl, thread_id, "swipe started")
-    print(f"[SWIPE_STARTED] tid={thread_id} target={target_username} texts={texts}")
-
-
 def ig_worker_loop() -> None:
     delayer = UniqueMsDelay(min_ms=2200, max_ms=14500)
+
+    class UniqueMsDelay:
+        def __init__(self, min_ms=2200, max_ms=14500):
+            self.min_ms = min_ms
+            self.max_ms = max_ms
+            self.last_ms = None
+
+        def next_sleep(self) -> float:
+            ms = random.randint(self.min_ms, self.max_ms)
+            if ms == self.last_ms:
+                ms = self.max_ms if ms < self.max_ms else self.min_ms
+            self.last_ms = ms
+            return ms / 1000.0
+
     handled_cmds: Set[str] = set()
 
     while True:
         with STATE_LOCK:
             cl = IG_CLIENT
             my_uid = IG_USER_ID
-            active_jobs = [(tid, j) for tid, j in JOBS.items() if j.running]
+            active_jobs = [(tid, j) for tid, j in JOBS.items() if j.get("running", False)]
 
         if not cl:
             time.sleep(2.0)
             continue
 
         try:
-            threads = cl.direct_threads(amount=DEFAULT_THREADS_AMOUNT)
+            threads = cl.direct_threads(amount=IG_THREADS_AMOUNT)
             for th in threads:
                 tid = str(th.id)
                 msgs = list(reversed(th.messages or []))
@@ -496,27 +457,25 @@ def ig_worker_loop() -> None:
             print(f"[IG_POLL_ERR] {type(e).__name__}: {e}")
 
         for tid, job in active_jobs:
-            if not job.running or not job.texts:
+            if not job.get("running", False) or not job.get("texts"):
                 continue
             try:
-                limit = DEFAULT_BACKLOG_LIMIT if not job.backlog_done else 30
+                limit = IG_BACKLOG_LIMIT if not job.get("backlog_done", False) else 30
                 msgs = fetch_ordered_messages(cl, tid, limit=limit)
                 if not msgs:
                     continue
 
-                target_user = (job.target_username or "").strip().lstrip("@").lower()
+                target_user = (job.get("target_username") or "").strip().lstrip("@").lower()
                 candidates = []
                 for m in msgs:
                     mid = str(m.id)
-                    if mid in job.seen_msg_ids:
+                    if mid in job.get("seen_msg_ids", []):
                         continue
                     m_uid = str(getattr(m, "user_id", "") or "")
                     if my_uid and m_uid == my_uid:
-                        job.mark_seen(mid)
                         continue
                     m_txt = (getattr(m, "text", None) or "").strip()
                     if m_txt.startswith("!") or m_txt.lower() == "ping":
-                        job.mark_seen(mid)
                         continue
                     if target_user:
                         m_uname = (getattr(m, "username", "") or "").strip().lstrip("@").lower()
@@ -526,32 +485,34 @@ def ig_worker_loop() -> None:
                             continue
                     candidates.append(m)
 
-                if not job.backlog_done:
-                    job.backlog_done = True
+                if not job.get("backlog_done", False):
+                    job["backlog_done"] = True
 
-                batch_size = len(candidates) if not job.backlog_done else 5
+                batch_size = len(candidates) if not job.get("backlog_done", False) else 5
                 for m in candidates[:batch_size]:
-                    if not job.running:
+                    if not job.get("running", False):
                         break
-                    line = job.texts[job.cursor_idx % len(job.texts)]
-                    job.cursor_idx += 1
+                    line = job["texts"][job["cursor_idx"] % len(job["texts"])]
+                    job["cursor_idx"] += 1
                     send_quoted_reply(cl, tid, line, str(m.id))
-                    job.mark_seen(str(m.id))
+                    job["seen_msg_ids"].append(str(m.id))
+                    if len(job["seen_msg_ids"]) > 5000:
+                        job["seen_msg_ids"] = job["seen_msg_ids"][-2500:]
                     time.sleep(delayer.next_sleep())
 
-                job.rate_streak = 0
             except Exception as e:
                 err = str(e).lower()
-                job.rate_streak += 1
+                streak = job.get("rate_streak", 0) + 1
+                job["rate_streak"] = streak
                 if "429" in err or "feedback_required" in err or "challenge" in err:
-                    cooldown = min(300, 25 * (2 ** min(job.rate_streak, 4)))
-                    print(f"[RATE_LIMIT] thread={tid} streak={job.rate_streak} sleep={cooldown}s")
+                    cooldown = min(300, 25 * (2 ** min(streak, 4)))
+                    print(f"[RATE_LIMIT] thread={tid} streak={streak} sleep={cooldown}s")
                     time.sleep(cooldown)
                 else:
                     print(f"[JOB_ERR] thread={tid} err={type(e).__name__}: {e}")
                     time.sleep(3.0)
 
-        time.sleep(DEFAULT_POLL_SEC)
+        time.sleep(IG_POLL_SEC)
 
 
 def start_background_threads() -> None:
@@ -568,15 +529,17 @@ start_background_threads()
 @app.get("/health")
 def health():
     with STATE_LOCK:
-        session_label = IG_USERNAME or IG_USER_ID or ""
-        owner_label = IG_OWNER_USERNAME or ""
-        return jsonify({
-            "ok": True,
-            "ig_status": IG_STATUS,
-            "id": session_label,
-            "owner": owner_label,
-            "active_jobs": [tid for tid, j in JOBS.items() if j.running],
-        })
+        session_label = IG_USERNAME or IG_USER_ID or "not_logged_in"
+        owner_label = IG_OWNER_USERNAME or "not_set"
+        active_jobs = [tid for tid, j in JOBS.items() if j.get("running", False)]
+    return jsonify({
+        "ok": True,
+        "ig_status": IG_STATUS,
+        "id": session_label,
+        "owner": owner_label,
+        "active_jobs": active_jobs,
+        "uptime": int(time.monotonic() - BOOT_TIME),
+    })
 
 
 if __name__ == "__main__":
