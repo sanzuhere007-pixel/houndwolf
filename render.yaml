@@ -1,0 +1,30 @@
+services:
+  - type: web
+    name: instagram-quote-reply-helper
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn --workers 1 --threads 4 --timeout 120 app:app
+    healthCheckPath: /health
+    envVars:
+      - key: TG_BOT_TOKEN
+        sync: false
+      - key: TG_ADMIN_ID
+        sync: false
+      - key: IG_SESSION_ID
+        sync: false
+      - key: IG_OWNER_ID
+        sync: false
+      - key: IG_OWNER_USERNAME
+        sync: false
+      - key: IG_POLL_SEC
+        value: "5"
+      - key: IG_THREADS_AMOUNT
+        value: "10"
+      - key: SEND_INTERVAL_SECONDS
+        value: "30"
+      - key: BOT_DB_PATH
+        value: /var/data/bot_queue.sqlite3
+    disk:
+      name: bot-queue-data
+      mountPath: /var/data
+      sizeGB: 1
